@@ -284,6 +284,8 @@ jobs:
   # Offline tests for the Release step of catapult-image.yml / rest-image.yml. That step
   # runs only after an image has been PUBLISHED, so a bug in it would otherwise surface
   # only on a real release. A stub `gh` stands in for the API; seconds, no credentials.
+  # Also tests the version ordering of upstream-release-watch.yml (`.postN` re-releases,
+  # dated pins), which otherwise only runs weekly against live tags.
   image-release-notes:
     runs-on: ubuntu-latest
     steps:
@@ -291,6 +293,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash .github/scripts/test-image-release.sh
+      - run: bash .github/scripts/test-release-watch-versions.sh
 
   # Second fast canary for the catapult image, covering what the staging test cannot: that
   # the Dockerfile can still be GENERATED from upstream's tree at all. The image build is

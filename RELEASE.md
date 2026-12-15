@@ -295,6 +295,10 @@ upstream `org.symbol:symbol-sdk`, which would carry the same version numbers.)
   `origin` as tags. (Upstream tags ARE preserved on the fork automatically —
   outside the tag namespace; see "Upstream tag archive" below.)
 - Do not tag the non-published `client/rest`.
+- Container images are the exception to the package-coordinate form: they are tagged
+  `catapult-image-v<upstream>` / `rest-image-v<upstream>`, plus `.post<N>` for a NEMTUS
+  re-release of the same upstream version (`rest-image-v2.5.2.post1`) — see "Container
+  images".
 
 ## Container images
 
@@ -346,7 +350,8 @@ gh workflow run catapult-image.yml --repo nemtus/symbol --ref dev -f push=true -
 
 This checks out **that tag** — byte-identical upstream source — and rebuilds it, so the
 Dockerfile's `apt-get update && apt-get upgrade -y` picks up everything published since.
-**Zero divergence from upstream**: only the base layers move. (The workflow logic itself
+**Zero divergence from upstream**: only the base layers move. (The one sanctioned
+exception is a `.postN` re-release — see "NEMTUS re-releases" below.) (The workflow logic itself
 comes from the dispatched ref, so you get current build/publish logic with the released
 source.) The rebuild publishes a new dated tag and the `release` job appends a row to the
 Release's Builds table (a hand-written Release without one gets a Builds section added).
@@ -366,6 +371,55 @@ pick it up.
 > image to whatever base was seen first rather than tracking it — silently defeating the
 > same goal.
 
+### NEMTUS re-releases (`.postN`)
+
+A security rebuild cannot fix a vulnerability **inside the application's dependencies**:
+it rebuilds the release tag's source, and `npm install --omit=dev` installs exactly what
+that tag's `package-lock.json` pins. When the fix exists only in a newer commit of this
+mirror (e.g. upstream's dependency updates merged by mirror-sync after the release) and
+upstream has not released it, the image is re-released from that commit under the same
+upstream version plus a **`.postN`** suffix — the same convention as the PyPI packages
+(`3.3.2.post1`, see "Publishing from the upstream release tag" above):
+
+```sh
+git tag -a rest-image-v2.5.2.post1 <dev-sha> -m "symbol-rest image v2.5.2.post1
+
+Re-release from dev lockfile: ws 8.22.0 -> 8.23.1 (GHSA-37g9-w4hg-h9qr, high)."
+git push origin rest-image-v2.5.2.post1
+```
+
+**When this exception to "zero divergence" is allowed** — all of:
+
+1. the **published** image has a vulnerability with a real impact on it (reachable in
+   how the component is run — not merely reported by a scanner), and a security rebuild
+   does not fix it;
+2. upstream has **no release** that contains the fix (if it has one, release that
+   version instead);
+3. the commit to release is a `dev` commit whose only differences from the release tag
+   in the component are upstream's own changes merged by mirror-sync (typically lockfile
+   updates) — the re-release brings upstream code forward, it never carries
+   nemtus-authored changes to the component;
+4. the reason is written in the **annotated** tag message (it goes into the Release).
+
+Everything else works as for a normal release:
+
+- images `:v2.5.2.post1`, `:v2.5.2.post1-<YYYYMMDD>`, `:latest`, `:sha-<sha>`; pin the
+  dated tag in `versions.env` of `nemtus/symbol-networks` as usual;
+- the Release `rest-image-v2.5.2.post1` (`image-release.sh`) strips `.postN` for the
+  upstream tag (`rest/v2.5.2`) and the CHANGELOG section (2.5.2), and states that it is
+  a NEMTUS re-release, with a compare link to the previous release
+  (`rest-image-v2.5.2`, or `.post<N-1>`) and the tag message as the reason;
+- later security rebuilds dispatch `release_tag=rest-image-v2.5.2.post1`;
+- `upstream-release-watch.yml` orders `2.5.2 < 2.5.2-<date> < 2.5.2.post1 <
+  2.5.2.post1-<date> < 2.5.3`: the re-release raises no "new upstream" action, an old
+  pin raises "bump `versions.env`", and upstream 2.5.3 is still detected.
+
+`N` starts at 1 and counts per upstream version (`.post1`, `.post2`, …). The next upstream
+release (`rest-image-v2.5.3`) has no suffix again. Use **only** `.postN`: a four-number
+version is ambiguous (catapult's upstream versions already have four numbers,
+`1.0.3.11`), and any other suffix is rejected by `image-release.sh` and ignored by the
+watch.
+
 ### What the tags do
 
 | tag | behaviour | why |
@@ -381,9 +435,11 @@ therefore check the registry right after logging in and **fail before building**
 dated tag already exists; re-run on a later UTC day. (Deliberately simple; revisit — e.g.
 with a same-day suffix — only if same-day rebuilds become a real need.)
 
-The dated tag is deliberately invisible to `upstream-release-watch.yml`: that workflow
-filters tags through `^[0-9]+(\.[0-9]+)*$` after stripping the prefix, so `2.5.1-20261031`
-is dropped and cannot trip its upstream/image/pin comparisons or its MISCONFIG error.
+The dated tag is deliberately invisible to `upstream-release-watch.yml`'s tag lists: that
+workflow filters git tags through `^[0-9]+(\.[0-9]+)*(\.post[0-9]+)?$` after stripping the
+prefix. Dated **pins** in `versions.env` are compared with their own ordering (number,
+then `.postN`, then date — not `sort -V`, which ranks `2.5.2.post1` below
+`2.5.2-20261114`); a pin newer than the newest image tag is checked against the registry.
 
 ### Dispatch without `release_tag`
 

@@ -45,12 +45,31 @@ jobs:
           # nothing exits 1 and would kill the whole script through the command
           # substitution, silently. Empty results are legitimate and handled
           # explicitly below.
-          latest_tag() { # $1 = repo url, $2 = tag prefix; newest stable X.Y[.Z..]
+          # >>> version-compare (tested by .github/scripts/test-release-watch-versions.sh)
+          # Versions here are X.Y[.Z..], optionally with a NEMTUS re-release `.postN`
+          # (image tags only, e.g. 2.5.2.post1) and, for versions.env pins, an immutable
+          # build date `-YYYYMMDD`. Ordered as: numbers, then postN, then date — so
+          # 2.5.2 < 2.5.2-20261114 < 2.5.2.post1 < 2.5.2.post1-20261216 < 2.5.3.
+          # `sort -V` cannot be used: it orders 2.5.2.post1 BELOW 2.5.2-20261114, which
+          # would hide the "bump the pin" action after a re-release.
+          vkey() { # sortable fixed-width key; unparseable -> empty (sorts lowest)
+            local v="$1" key='' n i
+            [[ "${v}" =~ ^([0-9]+(\.[0-9]+)*)(\.post([0-9]+))?(-([0-9]{8}))?$ ]] || return 0
+            local post="${BASH_REMATCH[4]:-0}" date="${BASH_REMATCH[6]:-0}"
+            IFS=. read -r -a n <<<"${BASH_REMATCH[1]}"
+            for i in 0 1 2 3 4 5 6 7; do key+="$(printf '%09d.' "$((10#${n[i]:-0}))")"; done
+            printf '%s%09d.%09d\n' "${key}" "$((10#${post}))" "$((10#${date}))"
+          }
+          newer() { local a b; a="$(vkey "$1")"; b="$(vkey "$2")"; [[ "${a}" > "${b}" ]]; }
+          latest_tag() { # $1 = repo url, $2 = tag prefix; newest stable X.Y[.Z..][.postN]
+            local v
             { git ls-remote "${1}" "refs/tags/${2}*" \
                 | grep -v '\^{}$' | awk '{print $2}' | sed -e 's|^refs/tags/||' | sort -u \
-                | sed -n "s|^${2}||p" | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tail -1; } || true
+                | sed -n "s|^${2}||p" | grep -E '^[0-9]+(\.[0-9]+)*(\.post[0-9]+)?$' \
+                | while read -r v; do printf '%s %s\n' "$(vkey "${v}")" "${v}"; done \
+                | LC_ALL=C sort | tail -1 | cut -d' ' -f2; } || true
           }
-          newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
+          # <<< version-compare
 
           # Is image tag $2 published for ghcr image $1? 0 = yes, 1 = no (404), 2 = could not tell.
           # Anonymous pull token + manifest HEAD; fail closed on anything but 200/404.
@@ -102,8 +121,8 @@ jobs:
             fi
             if newer "${pin}" "${img}"; then
               # A pin newer than the newest image TAG is expected for a NEMTUS rebuild
-              # (e.g. v1.0.3.9-20261101): rebuilds re-publish an existing release tag
-              # under a dated image tag and create no git tag. So ask the registry.
+              # (e.g. v1.0.3.9-20261101, v2.5.2.post1-20261216): every publish adds a dated
+              # image tag but no git tag. So ask the registry.
               local rc=0
               image_published "${ghcr}" "v${pin}" || rc=$?
               case "${rc}" in
