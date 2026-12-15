@@ -18,6 +18,15 @@
 # Idempotent: a row whose dated tag is already in the Release is never added twice, and
 # re-running a first publish never rewrites an existing Release.
 #
+# NEMTUS RE-RELEASES (`.postN`, as for the PyPI packages): `rest-image-v2.5.2.post1`
+# publishes a NEWER commit of this mirror while upstream is still at 2.5.2 — e.g. a
+# dependency lockfile update that upstream has not released, to fix a vulnerability in
+# the published image. The suffix never exists upstream, so it is stripped for the
+# upstream tag (`rest/v2.5.2`) and the CHANGELOG section (2.5.2), and the Release says
+# it is a re-release, with the reason taken from the annotated tag's message. A plain
+# version — including catapult's four-number upstream versions such as 1.0.3.11 — is
+# always upstream's own version.
+#
 # Inputs (environment):
 #   COMPONENT     catapult | rest
 #   RELEASE_TAG   git tag of the release, e.g. catapult-image-v1.0.3.10
@@ -28,6 +37,7 @@
 #   RUN_URL       URL of the workflow run (optional)
 #   GITHUB_REPOSITORY, GH_TOKEN   as provided by Actions
 #   CHANGELOG_FILE  (tests) read the changelog from this file instead of the GitHub API
+#   TAG_MESSAGE_FILE  (tests) read the annotated tag message from this file instead of the API
 #
 # Usage:
 #   image-release.sh              create / update the Release
@@ -89,11 +99,15 @@ esac
 
 # catapult-image-v1.0.3.10 -> v1.0.3.10 -> 1.0.3.10
 version="${RELEASE_TAG#"${tag_prefix}"}"
-if [ "${version}" = "${RELEASE_TAG}" ] || ! printf '%s' "${version}" | grep -qE '^v[0-9]+(\.[0-9]+)*$'; then
-	echo "::error::RELEASE_TAG '${RELEASE_TAG}' is not a ${tag_prefix}v<version> release tag" >&2
+if [ "${version}" = "${RELEASE_TAG}" ] || ! printf '%s' "${version}" | grep -qE '^v[0-9]+(\.[0-9]+)*(\.post[1-9][0-9]*)?$'; then
+	echo "::error::RELEASE_TAG '${RELEASE_TAG}' is not a ${tag_prefix}v<version>[.post<N>] release tag" >&2
 	exit 2
 fi
 bare_version="${version#v}"
+# rest-image-v2.5.2.post1 -> upstream 2.5.2, nemtus re-release 1 (0 = not a re-release).
+upstream_version="${bare_version%.post*}"
+post=0
+[ "${upstream_version}" != "${bare_version}" ] && post="${bare_version##*.post}"
 if ! printf '%s' "${DATED_TAG}" | grep -qE "^${version//./\\.}-[0-9]{8}\$"; then
 	echo "::error::DATED_TAG '${DATED_TAG}' is not ${version}-<YYYYMMDD>" >&2
 	exit 2
@@ -111,7 +125,7 @@ case "${BUILD_KIND}" in
 		;;
 esac
 
-upstream_tag="${upstream_prefix}${bare_version}"
+upstream_tag="${upstream_prefix}${upstream_version}"
 server_url="${GITHUB_SERVER_URL:-https://github.com}"
 changelog_url="${server_url}/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/${changelog_path}"
 marker='<!-- nemtus:image-builds -->'
@@ -134,7 +148,7 @@ changelog_section() {
 		text="$(gh api -H 'Accept: application/vnd.github.raw' \
 			"repos/${GITHUB_REPOSITORY}/contents/${changelog_path}?ref=${RELEASE_TAG}" 2>/dev/null)" || return 0
 	fi
-	printf '%s\n' "${text}" | awk -v v="${bare_version}" '
+	printf '%s\n' "${text}" | awk -v v="${upstream_version}" '
 		BEGIN { found = 0 }
 		/^## / {
 			if (found) exit
@@ -148,13 +162,48 @@ changelog_section() {
 	' | sed -e '/./,$!d' | sed -e ':a' -e '/^\n*$/{$d;N;ba' -e '}'
 }
 
+# The message of the annotated release tag (`git tag -a ... -m <message>`), used as the
+# reason of a re-release. Empty for a lightweight tag or when it cannot be read.
+tag_message() {
+	if [ -n "${TAG_MESSAGE_FILE:-}" ]; then
+		cat "${TAG_MESSAGE_FILE}"
+		return 0
+	fi
+	local ref
+	ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" \
+		-q '.object.type + " " + .object.sha' 2>/dev/null)" || return 0
+	[ "${ref%% *}" = 'tag' ] || return 0
+	gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ref#* }" -q .message 2>/dev/null || return 0
+}
+
 new_release_notes() {
-	local section
+	local section previous reason
 	section="$(changelog_section)"
 	cat <<EOF
 ${subject}, published by the ${owner} mirror, tracking upstream \`symbol/symbol\` ${upstream_name}
-**${version}** (upstream tag \`${upstream_tag}\`).
+**v${upstream_version}** (upstream tag \`${upstream_tag}\`).
 
+EOF
+	if [ "${post}" -gt 0 ]; then
+		if [ "${post}" -eq 1 ]; then
+			previous="${tag_prefix}v${upstream_version}"
+		else
+			previous="${tag_prefix}v${upstream_version}.post$((post - 1))"
+		fi
+		reason="$(tag_message | sed -e 's/^/> /')"
+		cat <<EOF
+> [!IMPORTANT]
+> **NEMTUS re-release ${post} of upstream ${upstream_name} ${upstream_version}** (\`.post${post}\`). Upstream has not
+> released a newer ${upstream_name}; this image is built from a newer commit of this mirror than
+> \`${previous}\` — e.g. an updated dependency lockfile — to fix the published image.
+> Changes: [\`${previous}...${RELEASE_TAG}\`](${server_url}/${GITHUB_REPOSITORY}/compare/${previous}...${RELEASE_TAG})
+EOF
+		if [ -n "${reason}" ]; then
+			printf '>\n> Reason (from the release tag):\n>\n%s\n' "${reason}"
+		fi
+		printf '\n'
+	fi
+	cat <<EOF
 \`\`\`
 docker pull ${image}:${DATED_TAG}
 \`\`\`
@@ -169,7 +218,7 @@ ${builds_header}
 ${row}
 ${marker}
 
-### Upstream changes in ${version}
+### Upstream changes in v${upstream_version}
 
 EOF
 	if [ -n "${section}" ]; then

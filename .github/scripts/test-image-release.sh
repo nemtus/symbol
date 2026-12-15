@@ -32,6 +32,14 @@ case "$1 $2" in
 	'release create' | 'release edit')
 		notes_from_args "$@" >"${STATE}/body"
 		;;
+	'api repos/'*)
+		# $STATE/tagref: "<type> <sha>" of the release tag ref; $STATE/tagmsg: its message.
+		case "$2" in
+			*/git/ref/tags/*) [ -f "${STATE}/tagref" ] || exit 1; cat "${STATE}/tagref" ;;
+			*/git/tags/*) cat "${STATE}/tagmsg" ;;
+			*) echo "unexpected gh call: $*" >&2; exit 1 ;;
+		esac
+		;;
 	*)
 		echo "unexpected gh call: $*" >&2
 		exit 1
@@ -131,12 +139,49 @@ check 'rest upstream tag' grep -qF '(upstream tag `rest/v2.5.2`)' "${s}/body"
 check 'rest changelog section' grep -qF -- '- trustProxy' "${s}/body"
 check 'rest older section excluded' bash -c "! grep -qF -- '- old' '${s}/body'"
 
+# 6b. The upstream part of catapult's four-number versions is never read as a re-release.
+s="${work}/s6b"
+mkdir -p "${s}"
+run "${s}" COMPONENT=catapult RELEASE_TAG=catapult-image-v1.0.3.11 DATED_TAG=v1.0.3.11-20261118 \
+	CHANGELOG_FILE="${work}/CHANGELOG.md" >/dev/null
+check 'catapult 4-number version is the upstream tag' grep -qF '(upstream tag `client/catapult/v1.0.3.11`)' "${s}/body"
+check 'catapult plain release is not a re-release' bash -c "! grep -qF 'NEMTUS re-release' '${s}/body'"
+check 'plain release reads no tag message' bash -c "! grep -q '^gh api' '${s}/calls'"
+
+# 8. A NEMTUS re-release (.postN) points at the upstream version it rebuilds.
+s="${work}/s8"
+mkdir -p "${s}"
+printf 'tag 0123abcd\n' >"${s}/tagref"
+printf 'symbol-rest image v2.5.2.post1\n\nws 8.23.1 (GHSA-37g9-w4hg-h9qr)\n' >"${s}/tagmsg"
+run "${s}" COMPONENT=rest RELEASE_TAG=rest-image-v2.5.2.post1 DATED_TAG=v2.5.2.post1-20261216 \
+	CHANGELOG_FILE="${work}/CHANGELOG.rest.md" >/dev/null
+check 're-release Release title keeps .post1' grep -qF -- "--title ghcr.io/nemtus/symbol-rest v2.5.2.post1" "${s}/calls"
+check 're-release upstream tag drops .post1' grep -qF '(upstream tag `rest/v2.5.2`)' "${s}/body"
+check 're-release tracks upstream v2.5.2' grep -qxF '**v2.5.2** (upstream tag `rest/v2.5.2`).' "${s}/body"
+check 're-release changelog section is 2.5.2' grep -qF -- '- trustProxy' "${s}/body"
+check 're-release changelog heading' grep -qx '### Upstream changes in v2.5.2' "${s}/body"
+check 're-release is marked' grep -qF 'NEMTUS re-release 1 of upstream rest 2.5.2' "${s}/body"
+check 're-release compares with the plain release' grep -qF '/compare/rest-image-v2.5.2...rest-image-v2.5.2.post1)' "${s}/body"
+check 're-release reason from the tag message' grep -qxF '> ws 8.23.1 (GHSA-37g9-w4hg-h9qr)' "${s}/body"
+check 're-release dated row' grep -qF '| `v2.5.2.post1-20261216` |' "${s}/body"
+
+# 9. post2 compares with post1; a lightweight tag gives no reason but still the marker.
+s="${work}/s9"
+mkdir -p "${s}"
+printf 'commit 0123abcd\n' >"${s}/tagref"
+run "${s}" COMPONENT=rest RELEASE_TAG=rest-image-v2.5.2.post2 DATED_TAG=v2.5.2.post2-20261220 \
+	CHANGELOG_FILE="${work}/CHANGELOG.rest.md" >/dev/null
+check 'post2 compares with post1' grep -qF '/compare/rest-image-v2.5.2.post1...rest-image-v2.5.2.post2)' "${s}/body"
+check 'lightweight tag: marker without reason' bash -c "grep -qF 'NEMTUS re-release 2 of' '${s}/body' && ! grep -qF 'Reason (from' '${s}/body'"
+
 # 7. Malformed inputs are rejected before any gh call.
 s="${work}/s7"
 mkdir -p "${s}"
 check 'rejects a non-release tag' bash -c "! { $(declare -f run); work='${work}'; script='${script}'; run '${s}' RELEASE_TAG=dev; } 2>/dev/null"
 check 'rejects a dated tag of another version' bash -c "! { $(declare -f run); work='${work}'; script='${script}'; run '${s}' DATED_TAG=v1.0.3.9-20261114; } 2>/dev/null"
 check 'rejects an unrecorded digest' bash -c "! { $(declare -f run); work='${work}'; script='${script}'; run '${s}' DIGEST=unknown; } 2>/dev/null"
+check 'rejects .post0' bash -c "! { $(declare -f run); work='${work}'; script='${script}'; run '${s}' RELEASE_TAG=catapult-image-v1.0.3.10.post0 DATED_TAG=v1.0.3.10.post0-20261114; } 2>/dev/null"
+check 'rejects other suffixes' bash -c "! { $(declare -f run); work='${work}'; script='${script}'; run '${s}' RELEASE_TAG=catapult-image-v1.0.3.10-nemtus.1 DATED_TAG=v1.0.3.10-nemtus.1-20261114; } 2>/dev/null"
 check 'rejects an unknown component' bash -c "! { $(declare -f run); work='${work}'; script='${script}'; run '${s}' COMPONENT=broker; } 2>/dev/null"
 check 'no gh call on rejected input' test ! -e "${s}/calls"
 
